@@ -1,0 +1,11 @@
+* text=auto eol=lf
+
+*.slnx text
+*.csproj text
+*.props text
+*.json text
+*.yml text
+
+*.png binary
+*.jpg binary
+*.ico binary

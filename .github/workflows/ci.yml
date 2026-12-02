@@ -1,0 +1,82 @@
+name: CI
+
+# Builds with warnings treated as errors, then starts both brokers and smoke-tests the API against
+# them: one publish has to be accepted by RabbitMQ and Kafka, and the RabbitMQ queues have to drain.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Build with warnings as errors
+        run: dotnet build -c Release -warnaserror
+
+      - name: Start brokers
+        run: docker compose up -d --wait
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          base=http://127.0.0.1:5080
+
+          # --no-launch-profile so ASPNETCORE_URLS decides the address, not launchSettings.json.
+          ASPNETCORE_URLS=$base \
+            dotnet run -c Release --no-build --no-launch-profile --project src/MessagingPlayground.Api > api.log 2>&1 &
+
+          # Poll an endpoint until its JSON satisfies a jq filter, and fail loudly instead of
+          # letting a later step report a puzzling error.
+          wait_for() {
+            for _ in $(seq 1 60); do
+              curl -fsS "$1" 2>/dev/null | jq -e "$2" > /dev/null 2>&1 && return 0
+              sleep 1
+            done
+            echo "Timed out waiting for $1 to satisfy: $2"
+            return 1
+          }
+
+          echo '--- both brokers ready'
+          wait_for "$base/health/ready" '.status == "Healthy"'
+
+          # The topic is created by a background initializer, so publishing before it exists would
+          # report Kafka as unavailable for no real reason.
+          wait_for "$base/api/kafka/topic" '.partitionCount == 3'
+
+          echo '--- one publish to both brokers'
+          response=$(curl -fsS -X POST "$base/api/orders" \
+            -H 'content-type: application/json' \
+            -d '{"customerId":"ci-customer","amount":12.5,"currency":"EUR"}')
+          echo "$response"
+          echo "$response" | jq -e '.published | length == 2 and all(.published)'
+
+          # Consumed and acked means the exchange, both bindings and both consumer loops worked.
+          echo '--- RabbitMQ queues drained'
+          wait_for "$base/api/rabbitmq/queues" \
+            '[.[] | select(.queue != "orders.dead-letter")] | length == 2 and all(.consumers >= 1 and .readyMessages == 0)'
+
+          echo '--- Kafka consumer group has both consumer instances'
+          wait_for "$base/api/kafka/consumers" '.members | length == 2'
+
+      - name: Diagnostics
+        if: failure()
+        run: |
+          cat api.log || true
+          docker compose logs --no-color || true
